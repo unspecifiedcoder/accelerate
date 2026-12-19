@@ -23,6 +23,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from parameterized import parameterized
 
 from accelerate.accelerator import Accelerator
 from accelerate.test_utils.testing import AccelerateTestCase
@@ -35,14 +36,19 @@ if dist.is_available() and is_torch_version(">=", "2.6"):
 
 
 @contextmanager
-def _distributed_context(rank, directory):
-    environment = {"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": "4"}
+def _distributed_context(rank, directory, world_size=4):
+    environment = {
+        "RANK": str(rank),
+        "LOCAL_RANK": str(rank),
+        "WORLD_SIZE": str(world_size),
+        "LOCAL_WORLD_SIZE": str(world_size),
+    }
     with patch.dict(os.environ, environment), patch("torch._C._get_accelerator", return_value=torch.device("cpu")):
         dist.init_process_group(
             "gloo",
             init_method=f"file://{directory}/rendezvous",
             rank=rank,
-            world_size=4,
+            world_size=world_size,
             timeout=timedelta(seconds=60),
         )
         try:
@@ -91,6 +97,34 @@ def _gradient_clipping_worker(rank, directory):
                 torch.testing.assert_close(grad, expected.grad)
 
 
+def _prepare_model_after_evaluation_worker(rank, directory, mixed_precision, dynamo_backend):
+    with _distributed_context(rank, directory, world_size=2):
+        accelerator = Accelerator(cpu=True, mixed_precision=mixed_precision, dynamo_backend=dynamo_backend)
+        model = torch.nn.Linear(1, 1, bias=False)
+        torch.nn.init.zeros_(model.weight)
+        original_model = model
+        model = accelerator.prepare_model(model, evaluation_mode=True)
+        original_forward = getattr(original_model, "_original_forward", None)
+        with torch.no_grad():
+            model.eval()(torch.ones(1, 1))
+        assert accelerator.prepare_model(model, evaluation_mode=True) is model
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.25)
+        model, optimizer = accelerator.prepare(model, optimizer)
+        loss = (model.train()(torch.ones(1, 1)) - (1 + 2 * rank)).square().mean() / 2
+        accelerator.backward(loss)
+        optimizer.step()
+
+        weights = accelerator.gather(next(model.parameters()).detach()).flatten()
+        assert weights.tolist() == [0.5, 0.5]
+        distributed_model = model if dynamo_backend == "no" else model._orig_mod
+        assert isinstance(distributed_model, torch.nn.parallel.DistributedDataParallel)
+        assert accelerator.unwrap_model(model, keep_torch_compile=False) is original_model
+        assert getattr(original_model, "_original_forward", None) is original_forward
+        assert accelerator.prepare_model(model) is model
+        assert len(accelerator._models) == 1
+
+
 class DistributedUtilsTester(AccelerateTestCase):
     @skipUnless(
         dist.is_available() and dist.is_gloo_available() and is_torch_version(">=", "2.6"),
@@ -99,3 +133,14 @@ class DistributedUtilsTester(AccelerateTestCase):
     def test_clip_grad_norm_dtensor_aware(self):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(_gradient_clipping_worker, args=(directory,), nprocs=4, join=True)
+
+    @parameterized.expand([("no", "no"), ("bf16", "no"), ("no", "eager")])
+    @skipUnless(dist.is_available() and dist.is_gloo_available(), "Requires distributed Gloo")
+    def test_prepare_model_after_evaluation(self, mixed_precision, dynamo_backend):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(
+                _prepare_model_after_evaluation_worker,
+                args=(directory, mixed_precision, dynamo_backend),
+                nprocs=2,
+                join=True,
+            )
